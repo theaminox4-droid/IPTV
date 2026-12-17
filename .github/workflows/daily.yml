@@ -1,0 +1,71 @@
+name: Refresh TV
+on:
+  push:
+    paths: ['.github/workflows/daily.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * *'
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build from public IPTV-org feeds
+        shell: python
+        run: |
+          import re, urllib.request, pathlib, collections
+          sources = [('01 Morocco','countries/ma'),('02 Arabic','languages/ara'),('03 French','languages/fra'),('04 English','languages/eng')]
+          genres = [('Sports','sports'),('Kids','kids|animation'),('News','news|business|weather'),('Documentaries','documentary|science|education|travel|culture'),('Movies','movies|classic'),('Series','series'),('Music','music'),('Entertainment','entertainment|comedy|lifestyle|cooking|fashion'),('Faith','religious'),('General','general|public'),('Local and civic','legislative|political')]
+          entries=[]
+          guide=''
+          def attr(line,key):
+              m=re.search(r' '+key+'="([^"]*)"',line)
+              return m[1] if m else ''
+          for rank,(lang,path) in enumerate(sources):
+              with urllib.request.urlopen('https://iptv-org.github.io/iptv/'+path+'.m3u',timeout=45) as r:
+                  data=r.read().decode('utf-8-sig')
+              if not data.startswith('#EXTM3U') or data.count('#EXTINF:') < [3,50,50,100][rank]:
+                  raise ValueError('Incomplete source: '+path)
+              guide=guide or attr(data.splitlines()[0],'x-tvg-url')
+              line=''
+              for row in data.splitlines():
+                  if row.startswith('#EXTINF:'):
+                      line,opts=row,[]
+                  elif row.startswith('#EXTVLCOPT:'):
+                      opts.append(row)
+                  elif line and row.startswith(('https://','http://')):
+                      meta=line
+                      line=''
+                      if '[Geo-blocked]' in meta and rank!=0: continue
+                      if '[Offline]' in meta or '[Blocked]' in meta: continue
+                      name=meta.split('",',1)[-1].strip()
+                      cid=attr(meta,'tvg-id')
+                      cat=attr(meta,'group-title').lower().split(';')
+                      genre=next((label for label,keys in genres if set(keys.split('|')).intersection(cat)),'Other')
+                      group=lang if rank==0 else lang+' - '+genre
+                      clean=re.sub(r'(?i)\s*(?:\(\d+[pi]\)|\[(?:not 24/7|geo-blocked)\]|\b(?:UHD|FHD|HD|SD))\s*$','',name).strip()
+                      identity=re.sub(r'@(SD|HD|FHD|UHD)$','',cid) or lang+':'+clean.casefold()
+                      q=re.search(r'\((\d+)[pi]\)',name)
+                      quality=int(q[1]) if q else 1080 if 'HD' in name or '@HD' in cid else 0
+                      out=re.sub(r'group-title="[^"]*"',f'group-title="{group}"',meta,count=1)
+                      entries.append((rank,-quality,group,name.casefold(),identity,row.strip(),out,opts))
+          seen,urls,chosen=set(),set(),[]
+          for rank,q,group,name,key,url,meta,opts in sorted(entries):
+              if key in seen or url in urls: continue
+              seen.add(key)
+              urls.add(url)
+              chosen.append((group,name,'\n'.join([meta,*opts,url])))
+          if len(chosen)<300: raise ValueError('Too few channels')
+          header='#EXTM3U'+(f' x-tvg-url="{guide}"' if guide.startswith('https://') else '')
+          pathlib.Path('Smarters.m3u').write_text(header+'\n'+''.join(block+'\n' for _,_,block in sorted(chosen)),encoding='utf-8')
+          print(len(chosen),collections.Counter(g for g,n,b in chosen))
+      - name: Save playlist if changed
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Smarters.m3u
+          git diff --cached --quiet || git commit -m "Refresh IPTV-org channels"
+          git push
